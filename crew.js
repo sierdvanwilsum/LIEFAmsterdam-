@@ -17,6 +17,7 @@ const notificationChoices = [
 const defaultNotificationPreferences = Object.fromEntries(notificationChoices.map(([key]) => [key, true]));
 let authEpoch = 0;
 let dataLoadSequence = 0;
+let dataAppliedSequence = 0;
 let demoOvertimeRequests = [];
 let hoursFilterUser = null;
 let hoursYear = "";
@@ -411,7 +412,7 @@ async function loadData() {
       return { data: null };
     }),
   ]);
-  if (state.user?.id !== userId || sequence !== dataLoadSequence) return;
+  if (state.user?.id !== userId || sequence < dataAppliedSequence) return;
   results.forEach(result => { if (result.error) throw result.error; });
   const data = Object.fromEntries(tables.map((table, index) => [table, results[index].data || []]));
   data.occupancy = results[tables.length].data || [];
@@ -421,6 +422,7 @@ async function loadData() {
   setOvertimeRequests(data, overtime.data);
   const extensionsReady = extra.every(result => !result.error);
   const subscriptionsChanged = extensionsReady !== state.extensionsReady || Boolean(overtime.data) !== Boolean(state.data?.overtime_requests);
+  dataAppliedSequence = sequence;
   state.data = data;
   state.extensionsReady = extensionsReady;
   if (state.dataChannel && subscriptionsChanged) { await supa.removeChannel(state.dataChannel); state.dataChannel = null; startDataChannel(); }
