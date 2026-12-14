@@ -46,6 +46,30 @@ eval(source + `
   check("afgeronde aanmelding zonder rol blijft zichtbaar", ownHours.includes("Niet ingedeeld") && (ownHours.match(/class="crew-data-row"/g) || []).length === 2);
   check("Mijn uren verbergt toekomstige diensten", !ownHours.includes("Toekomst"));
   check("Mijn uren verbergt collega", !ownHours.includes("Daan"));
+  const nightRequest = {
+    signup_id: "signup-a-night", status: "pending", created_at: "2020-12-13T10:00:00Z",
+    actual_start_at: "2020-12-11T16:00:00Z", actual_end_at: "2020-12-12T02:15:00Z", extra_minutes: 75
+  };
+  setOvertimeRequests(state.data, [nightRequest]);
+  check("een ingediende aanvraag toont de status zonder het totaal te wijzigen", myHoursPage().includes("Wacht op goedkeuring") && myHoursPage().includes("17 uur"));
+  nightRequest.status = "rejected";
+  check("afwijzing toont opnieuw indienen en telt niet mee", myOvertimePage(nightShift).includes("Opnieuw indienen") && workedMinutes(mySignup("night"), nightShift) === 540);
+  setOvertimeRequests(state.data, [{ ...nightRequest, status: "approved" }, nightRequest]);
+  check("goedgekeurde tijden en minuten komen per shift in Mijn uren", myHoursPage().includes("17:00–03:15") && myHoursPage().includes("18 uur 15 min"));
+  hoursYear = "2020"; hoursMonth = "11";
+  check("filter op jaar en lege maand sluit andere shifts uit", myHoursPage().includes("0 uur") && !myHoursPage().includes("Willy Wonka"));
+  hoursMonth = "";
+  check("jaarfilter toont alle maanden van het gekozen jaar", myHoursPage().includes("18 uur 15 min"));
+  const yearEndShift = { id: "year-end", event_id: "event", title: "Jaarwisseling", date: "2019-12-31", start_time: "21:00", end_time: "02:00" };
+  state.data.shifts.push(yearEndShift);
+  state.data.shift_signups.push({ id: "year-end-signup", shift_id: yearEndShift.id, user_id: "a", available: true });
+  check("jaarfilter groepeert een nachtdienst op zijn startdatum", !myHoursPage().includes("Jaarwisseling"));
+  hoursYear = "2019"; hoursMonth = "12";
+  check("de shift toont ook de einddatum in het nieuwe kalenderjaar", myHoursPage().includes("eindigt " + hoursDate("2020-01-01")) && myHoursPage().includes("5 uur"));
+  state.data.shifts.pop();
+  state.data.shift_signups.pop();
+  hoursYear = ""; hoursMonth = "";
+  setOvertimeRequests(state.data, []);
   check("één hartje in formulier", feedbackForm(nightShift).includes('name="rating" value="1"'));
   state.data.shift_feedback[0].rating = 5;
   check("vijf hartjes in formulier", (feedbackForm(nightShift).match(/class="crew-heart active"/g) || []).length === 5);

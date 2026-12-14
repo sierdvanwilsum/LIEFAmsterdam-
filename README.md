@@ -33,6 +33,14 @@ Als poort 8765 al bezet is, start met `python3 dev-server.py 8766` en open poort
 
 De app toont alleen medewerkerfuncties aan medewerkers. Managers krijgen daarnaast event-, shift-, rol-, crew-, taken- en documentenbeheer. Op het managerdashboard opent **Afgeronde shifts** een apart overzicht van alle afgelopen diensten, gekoppelde medewerkers en uren. Eventruimtes, taken en bestanden worden in Supabase door RLS afgeschermd per shift.
 
+## Uren en overuren
+
+Voer na de eerdere migraties [`20261214220000_overtime_requests.sql`](supabase/migrations/20261214220000_overtime_requests.sql) eenmalig uit in Supabase. De bestaande aanmeldingen en uren blijven beschikbaar.
+
+- Ga als medewerker naar **Mijn shifts → Mijn uren** en kies een jaar en maand. Per shift zie je het event, de rol, de startdatum, de werktijden en het urentotaal. Een nachtdienst telt mee op de startdatum.
+- Kies **Overuren doorgeven** bij een afgeronde shift en vul je werkelijke start en einde in. De manager kan de aanvraag beoordelen via **Manager → Overuren**. Pas na goedkeuring tellen de nieuwe tijden mee. Een afgewezen aanvraag kun je aanpassen en opnieuw indienen.
+- [`overtime_requests.sql`](supabase/tests/overtime_requests.sql) controleert de databaseflow en toegangsrechten binnen een transactie die wordt teruggedraaid. De test gebruikt twee bestaande medewerkerprofielen en één managerprofiel.
+
 ## PWA en pushmeldingen activeren
 
 Het officiële logo uit `design-references/image copy Lief Logo 2.png` staat als install-icoon in `public/icons/`. `manifest.webmanifest` en `sw.js` worden door de app geladen. Als de oude Crew/C-snelkoppeling nog het oude icoon toont, verwijder die snelkoppeling en voeg de app opnieuw toe. Op iPhone werken webpushmeldingen vanaf iOS 16.4 als de website via Safari aan het beginscherm is toegevoegd. Gebruik in productie HTTPS. Lokaal werkt `127.0.0.1` als veilige testomgeving.

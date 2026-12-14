@@ -16,6 +16,11 @@ const notificationChoices = [
 ];
 const defaultNotificationPreferences = Object.fromEntries(notificationChoices.map(([key]) => [key, true]));
 let authEpoch = 0;
+let dataLoadSequence = 0;
+let demoOvertimeRequests = [];
+let hoursFilterUser = null;
+let hoursYear = "";
+let hoursMonth = "";
 function supportsPush() { return Boolean(supa && window.isSecureContext && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window && window.LIEF_VAPID_PUBLIC_KEY); }
 function vapidBytes() { const value = window.LIEF_VAPID_PUBLIC_KEY.replace(/-/g, "+").replace(/_/g, "/"); return Uint8Array.from(atob(value.padEnd(Math.ceil(value.length / 4) * 4, "=")), c => c.charCodeAt(0)); }
 function pushDeviceId() {
@@ -161,10 +166,11 @@ function startDataChannel() {
   if (!supa || !state.user || state.dataChannel) return;
   let channel = supa.channel(`crew-data-${state.user.id}`);
   const tables = state.extensionsReady ? ["tasks", "documents", "shifts", "shift_roles", "shift_signups", "shift_swaps", "shift_feedback"] : ["tasks"];
+  if (state.data?.overtime_requests) tables.push("overtime_requests");
   for (const table of tables) {
     for (const event of ["INSERT", "UPDATE"]) channel = channel.on("postgres_changes", { event, schema: "public", table }, () => {
       clearTimeout(state.dataRefreshTimer);
-      state.dataRefreshTimer = setTimeout(() => refresh().catch(console.error), 180);
+      state.dataRefreshTimer = setTimeout(() => refresh(true).catch(console.error), 180);
     });
   }
   state.dataChannel = channel.subscribe();
@@ -238,8 +244,47 @@ function shiftEnd(shift) {
 }
 function isCompleted(shift) { return shiftEnd(shift).getTime() < Date.now(); }
 function plannedMinutes(shift) { return Math.round((shiftEnd(shift).getTime() - shiftStart(shift)) / 60000); }
-function workedMinutes(signup, shift) { return Number.isFinite(Number(signup.worked_minutes)) && signup.worked_minutes != null ? Number(signup.worked_minutes) : plannedMinutes(shift); }
-function hoursText(minutes) { return `${new Intl.NumberFormat("nl-NL", { maximumFractionDigits: 2 }).format(minutes / 60)} uur`; }
+function amsterdamIsoMinute(value) {
+  const { year, month, day, hour, minute } = Object.fromEntries(amsterdamFormatter.formatToParts(value).map(part => [part.type, part.value]));
+  return `${year}-${month}-${day}T${hour}:${minute}`;
+}
+function plannedTimes(shift) { return { start: shiftStart(shift), end: shiftEnd(shift).getTime() }; }
+function requestTimes(request) { return { start: Date.parse(request.actual_start_at), end: Date.parse(request.actual_end_at) }; }
+function overtimeOf(signup) { return state.data.overtime_by_signup?.get(signup.id); }
+function workedTimes(signup, shift) {
+  const request = overtimeOf(signup);
+  return request?.status === "approved" ? requestTimes(request) : plannedTimes(shift);
+}
+function minutesBetween(start, end) { return Math.round((end - start) / 60000); }
+function workedMinutes(signup, shift) {
+  const request = overtimeOf(signup);
+  if (request?.status === "approved") {
+    const { start, end } = requestTimes(request);
+    return minutesBetween(start, end);
+  }
+  return Number.isFinite(Number(signup.worked_minutes)) && signup.worked_minutes != null ? Number(signup.worked_minutes) : plannedMinutes(shift);
+}
+function hoursText(minutes) {
+  const hours = Math.floor(minutes / 60), remainder = minutes % 60;
+  return remainder ? `${hours ? `${hours} uur ` : ""}${remainder} min` : `${hours} uur`;
+}
+function hoursDate(date) { return dateText(date, { weekday: "short", day: "numeric", month: "short", year: "numeric" }); }
+function hoursRange({ start, end }) {
+  const [startDate, startTime] = amsterdamIsoMinute(start).split("T");
+  const [endDate, endTime] = amsterdamIsoMinute(end).split("T");
+  return `${startTime}–${endTime}${startDate === endDate ? "" : ` · eindigt ${hoursDate(endDate)}`}`;
+}
+function datedHoursRange(times) { return `${hoursDate(amsterdamIsoMinute(times.start).slice(0, 10))} · ${hoursRange(times)}`; }
+function setOvertimeRequests(data, requests) {
+  data.overtime_requests = requests;
+  data.overtime_by_signup = new Map();
+  for (const request of requests || []) {
+    const previous = data.overtime_by_signup.get(request.signup_id);
+    if (!previous || previous.status === "rejected" && (request.status !== "rejected" || request.created_at > previous.created_at)) {
+      data.overtime_by_signup.set(request.signup_id, request);
+    }
+  }
+}
 function workedSignups(shift) { return signupsOf(shift.id); }
 function feedbackOf(shiftId, userId) { return state.data.shift_feedback?.find(item => item.shift_id === shiftId && item.user_id === userId); }
 function ratingOf(item) { return Number.isInteger(item?.rating) && item.rating >= 1 && item.rating <= 5 ? item.rating : null; }
@@ -347,27 +392,43 @@ async function loadData() {
     const d = state.data;
     d.occupancy = d.shifts.map(shift => ({ shift_id: shift.id, signup_count: d.shift_signups.filter(x => x.shift_id === shift.id && x.available).length, assigned_count: d.shift_signups.filter(x => x.shift_id === shift.id && x.available && x.assigned_role).length }));
     d.role_occupancy = d.shift_roles.map(role => ({ shift_id: role.shift_id, role_name: role.name, assigned_count: d.shift_signups.filter(x => x.shift_id === role.shift_id && x.available && x.assigned_role === role.name).length }));
+    const ownSignups = new Set(d.shift_signups.filter(signup => signup.user_id === state.user.id).map(signup => signup.id));
+    setOvertimeRequests(d, isManager() ? demoOvertimeRequests : demoOvertimeRequests.filter(request => ownSignups.has(request.signup_id)));
     return;
   }
   const tables = ["profiles", "events", "shifts", "shift_roles", "shift_signups", "tasks", "documents"];
   const queries = tables.map(table => {
     const columns = table === "profiles" ? "id,full_name,role,avatar_url" : "*";
-    return isManager() && ["profiles", "events", "shifts", "shift_signups"].includes(table)
+    return ["events", "shifts", "shift_signups"].includes(table) || table === "profiles" && isManager()
       ? loadAllRows(table, columns) : supa.from(table).select(columns);
   });
-  const results = await Promise.all([...queries, supa.rpc("shift_occupancy"), supa.rpc("shift_role_occupancy")]);
+  const userId = state.user.id, sequence = ++dataLoadSequence;
+  const [results, extra, overtime] = await Promise.all([
+    Promise.all([...queries, supa.rpc("shift_occupancy"), supa.rpc("shift_role_occupancy")]),
+    Promise.all([supa.from("shift_swaps").select("*"), supa.from("shift_feedback").select("*")]),
+    loadAllRows("overtime_requests", "*").catch(error => {
+      if (!["42P01", "PGRST205"].includes(error.code)) throw error;
+      return { data: null };
+    }),
+  ]);
+  if (state.user?.id !== userId || sequence !== dataLoadSequence) return;
   results.forEach(result => { if (result.error) throw result.error; });
-  state.data = Object.fromEntries(tables.map((table, index) => [table, results[index].data || []]));
-  state.data.occupancy = results[tables.length].data || [];
-  state.data.role_occupancy = results[tables.length + 1].data || [];
-  const extra = await Promise.all([supa.from("shift_swaps").select("*"), supa.from("shift_feedback").select("*")]);
-  const hadExtensions = state.extensionsReady;
-  state.extensionsReady = extra.every(result => !result.error);
-  if (state.dataChannel && hadExtensions !== state.extensionsReady) { await supa.removeChannel(state.dataChannel); state.dataChannel = null; startDataChannel(); }
-  state.data.shift_swaps = extra[0].error ? [] : extra[0].data || [];
-  state.data.shift_feedback = extra[1].error ? [] : extra[1].data || [];
+  const data = Object.fromEntries(tables.map((table, index) => [table, results[index].data || []]));
+  data.occupancy = results[tables.length].data || [];
+  data.role_occupancy = results[tables.length + 1].data || [];
+  data.shift_swaps = extra[0].error ? [] : extra[0].data || [];
+  data.shift_feedback = extra[1].error ? [] : extra[1].data || [];
+  setOvertimeRequests(data, overtime.data);
+  const extensionsReady = extra.every(result => !result.error);
+  const subscriptionsChanged = extensionsReady !== state.extensionsReady || Boolean(overtime.data) !== Boolean(state.data?.overtime_requests);
+  state.data = data;
+  state.extensionsReady = extensionsReady;
+  if (state.dataChannel && subscriptionsChanged) { await supa.removeChannel(state.dataChannel); state.dataChannel = null; startDataChannel(); }
 }
-async function refresh() { await loadData(); render(); }
+async function refresh(preserveOvertimeForm = false) {
+  await loadData();
+  if (!preserveOvertimeForm || !root.querySelector('[data-form="overtime"]')) render();
+}
 async function refreshCurrent() {
   if (state.refreshing) return;
   state.refreshing = true;
@@ -544,12 +605,87 @@ function myShiftsPage() {
   const own = orderedShifts().filter(shift => mySignup(shift.id)?.available);
   const future = own.filter(shift => !isCompleted(shift));
   const past = own.filter(isCompleted).reverse();
-  return shell(`${heading("PERSOONLIJK ROOSTER", "Mijn shifts", "Alle diensten waarvoor jij je hebt aangemeld.")}<div class="crew-overview-link">${button("Mijn uren", "go", "hours")}</div><div class="crew-section-head"><h2>Aankomend</h2>${refreshButton()}</div><p><a class="crew-text-link" href="#marketplace">Bekijk dienstenmarktplaats ${icon("arrow", 15)}</a></p><div class="crew-shift-grid">${future.length ? future.map(shift => shiftCard(shift, { room: true })).join("") : empty("Nog geen aankomende shifts", "Bekijk de planning voor beschikbare diensten.", "planning", "Bekijk planning")}</div><div class="crew-section-head crew-past-title"><h2>Afgerond</h2></div><div class="crew-compact-list">${past.length ? past.map(shift => `<details class="crew-completed-item"><summary><span>${e(dateText(shift.date, { day: "numeric", month: "short" }))}</span><strong>${e(eventOf(shift)?.title || shift.title)}</strong><span>${e(shiftTime(shift))}</span><span>${feedbackOf(shift.id, state.user.id) ? "Feedback aanpassen" : "Feedback geven"}</span></summary><div class="crew-completed-body">${feedbackForm(shift)}</div></details>`).join("") : empty("Nog geen afgeronde shifts", "Na je eerste dienst kun je hier kort feedback geven.")}</div>`, "shifts");
+  return shell(`${heading("PERSOONLIJK ROOSTER", "Mijn shifts", "Alle diensten waarvoor jij je hebt aangemeld.")}<div class="crew-overview-link">${button("Mijn uren", "go", "hours")}</div><div class="crew-section-head"><h2>Aankomend</h2>${refreshButton()}</div><p><a class="crew-text-link" href="#marketplace">Bekijk dienstenmarktplaats ${icon("arrow", 15)}</a></p><div class="crew-shift-grid">${future.length ? future.map(shift => shiftCard(shift, { room: true })).join("") : empty("Nog geen aankomende shifts", "Bekijk de planning voor beschikbare diensten.", "planning", "Bekijk planning")}</div><div class="crew-section-head crew-past-title"><h2>Afgerond</h2></div><div class="crew-compact-list">${past.length ? past.map(shift => `<details class="crew-completed-item"><summary><span>${e(dateText(shift.date, { day: "numeric", month: "short" }))}</span><strong>${e(eventOf(shift)?.title || shift.title)}</strong><span>${e(shiftTime(shift))}</span><span>${feedbackOf(shift.id, state.user.id) ? "Feedback aanpassen" : "Feedback geven"}</span></summary><div class="crew-completed-body">${overtimeLink(shift, mySignup(shift.id))}${feedbackForm(shift)}</div></details>`).join("") : empty("Nog geen afgeronde shifts", "Na je eerste dienst kun je hier kort feedback geven.")}</div>`, "shifts");
 }
 function myHoursPage() {
-  const entries = orderedShifts().filter(shift => isCompleted(shift) && mySignup(shift.id)?.available).reverse();
-  const total = entries.reduce((sum, shift) => sum + workedMinutes(mySignup(shift.id), shift), 0);
-  return shell(`<a class="crew-back" href="#shifts">${icon("back", 16)} Terug naar mijn shifts</a>${heading("PERSOONLIJK ROOSTER", "Mijn uren", "Je afgeronde diensten.")}<div class="crew-hours-total"><span>Totaal gewerkt</span><strong>${hoursText(total)}</strong></div>${entries.length ? `<div class="crew-data-table crew-hours-table"><div class="crew-data-head"><span>Datum</span><span>Event</span><span>Rol</span><span>Tijd</span><span>Uren</span></div>${entries.map(shift => { const signup = mySignup(shift.id); return `<div class="crew-data-row"><span data-label="Datum">${e(dateText(shift.date, { day: "numeric", month: "short" }))}</span><strong data-label="Event">${e(eventOf(shift)?.title || shift.title)}</strong><span data-label="Rol">${e(signup.assigned_role || "Niet ingedeeld")}</span><span data-label="Tijd">${e(timeText(shift.start_time))}–${e(timeText(shift.end_time))}</span><strong data-label="Uren">${hoursText(workedMinutes(signup, shift))}</strong></div>`; }).join("")}</div>` : empty("Nog geen gewerkte uren", "Na je eerste afgeronde shift verschijnen je uren hier.")}`, "shifts");
+  if (hoursFilterUser !== state.user.id) {
+    hoursFilterUser = state.user.id;
+    hoursYear = "";
+    hoursMonth = "";
+  }
+  const shifts = new Map(state.data.shifts.map(shift => [shift.id, shift]));
+  const allEntries = state.data.shift_signups.filter(signup => signup.user_id === state.user.id && signup.available).flatMap(signup => {
+    const shift = shifts.get(signup.shift_id);
+    if (!shift || !isCompleted(shift)) return [];
+    const times = workedTimes(signup, shift);
+    return [{ shift, signup, times, date: amsterdamIsoMinute(times.start).slice(0, 10) }];
+  }).sort((a, b) => b.times.start - a.times.start);
+  const years = [...new Set([amsterdamIsoMinute(Date.now()).slice(0, 4), ...allEntries.map(entry => entry.date.slice(0, 4))])].sort().reverse();
+  const year = years.includes(hoursYear) ? hoursYear : "";
+  const month = year ? hoursMonth : "";
+  const period = month ? `${year}-${month}` : year;
+  const entries = allEntries.filter(entry => entry.date.startsWith(period));
+  const total = entries.reduce((sum, { signup, shift }) => sum + workedMinutes(signup, shift), 0);
+  const option = (value, label, selected) => `<option value="${value}" ${value === selected ? "selected" : ""}>${e(label)}</option>`;
+  const months = Array.from({ length: 12 }, (_, index) => String(index + 1).padStart(2, "0"));
+  const filters = `<div class="crew-form crew-hours-filters">
+    <label>Jaar<select data-action="hours-year">${option("", "Alle jaren", year)}${years.map(value => option(value, value, year)).join("")}</select></label>
+    <label>Maand<select data-action="hours-month" ${year ? "" : "disabled"}>${option("", "Alle maanden", month)}${months.map(value => option(value, dateText(`2000-${value}-01`, { month: "long" }), month)).join("")}</select></label>
+    ${refreshButton()}
+  </div>`;
+  const table = entries.length ? `<div class="crew-data-table crew-hours-table">
+    <div class="crew-data-head"><span>Startdatum</span><span>Event · shift</span><span>Rol</span><span>Werktijd</span><span>Uren</span><span>Overuren</span></div>
+    ${entries.map(({ shift, signup, times, date }) => `<div class="crew-data-row">
+      <span data-label="Startdatum">${e(hoursDate(date))}</span>
+      <strong data-label="Event">${e(eventOf(shift)?.title || shift.title)}${eventOf(shift) && eventOf(shift).title !== shift.title ? ` <small>· ${e(shift.title)}</small>` : ""}</strong>
+      <span data-label="Rol">${e(signup.assigned_role || "Niet ingedeeld")}</span>
+      <span data-label="Werktijd">${e(hoursRange(times))}</span>
+      <strong data-label="Uren">${hoursText(workedMinutes(signup, shift))}</strong>
+      <span class="crew-hours-action">${overtimeLink(shift, signup)}</span>
+    </div>`).join("")}
+  </div>` : empty("Geen gewerkte uren in deze periode", "Kies een andere periode of bekijk alle jaren.");
+  return shell(`<a class="crew-back" href="#shifts">${icon("back", 16)} Terug naar mijn shifts</a>
+    ${heading("PERSOONLIJK ROOSTER", "Mijn uren", "Een nachtdienst telt mee op de startdatum. Overuren tellen mee zodra je manager ze goedkeurt.")}
+    ${filters}<div class="crew-hours-total"><span>Totaal gewerkt</span><strong>${hoursText(total)}</strong><small>${entries.length} ${entries.length === 1 ? "shift" : "shifts"}</small></div>
+    ${configured && !state.data.overtime_requests ? `<p class="crew-alert">Overuren doorgeven is nog niet beschikbaar.</p>` : ""}${table}`, "shifts");
+}
+const overtimeStatuses = {
+  pending: ["Wacht op goedkeuring", "pending"],
+  approved: ["Goedgekeurd", "confirmed"],
+  rejected: ["Afgewezen", "open"],
+};
+function overtimeLink(shift, signup) {
+  if (!state.data.overtime_requests || shift.published === false) return "";
+  const request = overtimeOf(signup);
+  return `<a class="crew-overtime-link" href="#hours/${e(shift.id)}">${request ? badge(...overtimeStatuses[request.status]) : "Overuren doorgeven"}${icon("arrow", 15)}</a>`;
+}
+function myOvertimePage(shift) {
+  const signup = shift && mySignup(shift.id);
+  const back = `<a class="crew-back" href="#hours">${icon("back", 16)} Terug naar mijn uren</a>`;
+  if (!signup?.available || shift.published === false || !isCompleted(shift) || !state.data.overtime_requests) {
+    return shell(back + empty("Geen overuren beschikbaar", "Overuren doorgeven kan bij je eigen afgeronde shifts."), "shifts");
+  }
+  const planned = plannedTimes(shift);
+  const request = overtimeOf(signup);
+  const entered = request ? requestTimes(request) : planned;
+  const summary = request ? `<div class="crew-overtime-status">${badge(...overtimeStatuses[request.status])}
+    <p>Doorgegeven: <strong>${e(datedHoursRange(entered))}</strong> · ${hoursText(request.extra_minutes)} extra</p>
+  </div>` : "";
+  const form = !request || request.status === "rejected" ? `<form class="crew-form" data-form="overtime" data-id="${e(shift.id)}">
+      <div class="crew-overtime-fields">
+        <label>Werkelijke start<input type="datetime-local" name="actual_start" value="${amsterdamIsoMinute(entered.start)}" required></label>
+        <label>Werkelijk einde<input type="datetime-local" name="actual_end" value="${amsterdamIsoMinute(entered.end)}" required></label>
+      </div>
+      <label>Toelichting <small>(optioneel)</small><textarea name="note" maxlength="300">${e(request?.note || "")}</textarea></label>
+      <p class="crew-alert" data-overtime-error role="alert" hidden></p>
+      <button type="submit" class="crew-button primary"><span>${request ? "Opnieuw indienen" : "Overuren indienen"}</span><span class="crew-button-icon">${icon("arrow", 17)}</span></button>
+    </form>` : "";
+  const eventTitle = eventOf(shift)?.title || shift.title;
+  return shell(`${back}${heading("MIJN UREN", "Overuren", eventTitle === shift.title ? shift.title : `${eventTitle} · ${shift.title}`)}
+    <section class="crew-white-panel crew-overtime-panel">
+      <h2>Geplande shift</h2><p>${e(datedHoursRange(planned))} · ${hoursText(plannedMinutes(shift))}</p>
+      ${summary}${form}
+    </section>`, "shifts");
 }
 function swapForShift(shiftId) { return state.data.shift_swaps?.find(x => x.shift_id === shiftId && x.from_user === state.user?.id && !["approved", "rejected", "withdrawn"].includes(x.status)); }
 function offerableShifts() {
@@ -676,7 +812,46 @@ function managerQuickAction() {
   return "";
 }
 function managerOverviewActions() {
-  return `<div class="crew-manager-overviews"><div class="crew-overview-link">${button("Afgeronde shifts", "go", "completed-shifts")}</div><div class="crew-overview-link">${button("Feedback & afgeronde events", "go", "completed", "secondary")}</div></div>`;
+  const pending = state.data.overtime_requests?.filter(request => request.status === "pending").length || 0;
+  return `<div class="crew-manager-overviews">
+    <div class="crew-overview-link">${button("Afgeronde shifts", "go", "completed-shifts")}</div>
+    <div class="crew-overview-link">${button(pending ? `Overuren (${pending})` : "Overuren", "go", "overtime", pending ? "primary" : "secondary")}</div>
+    <div class="crew-overview-link">${button("Feedback & afgeronde events", "go", "completed", "secondary")}</div>
+  </div>`;
+}
+function managerOvertimePage() {
+  const requests = state.data.overtime_requests || [];
+  const signupById = new Map(state.data.shift_signups.map(signup => [signup.id, signup]));
+  const shiftById = new Map(state.data.shifts.map(shift => [shift.id, shift]));
+  const sorted = [...requests].sort((a, b) => b.created_at.localeCompare(a.created_at));
+  const pending = sorted.filter(request => request.status === "pending");
+  const reviewed = sorted.filter(request => request.status !== "pending");
+  function requestCard(request) {
+    const signup = signupById.get(request.signup_id);
+    const shift = shiftById.get(signup?.shift_id);
+    const title = shift ? eventOf(shift)?.title || shift.title : "Shift";
+    const planned = { start: Date.parse(request.planned_start_at), end: Date.parse(request.planned_end_at) };
+    return `<article class="crew-white-panel crew-overtime-card">
+      <div class="crew-section-head"><h3>${e(nameOf(signup?.user_id))}</h3>${badge(...overtimeStatuses[request.status])}</div>
+      <p>${e(title)}${shift && title !== shift.title ? ` · ${e(shift.title)}` : ""}</p>
+      <dl class="crew-overtime-times">
+        <div><dt>Gepland</dt><dd>${e(datedHoursRange(planned))}</dd></div>
+        <div><dt>Doorgegeven</dt><dd>${e(datedHoursRange(requestTimes(request)))}</dd></div>
+        <div><dt>Overuren</dt><dd>+${hoursText(request.extra_minutes)}</dd></div>
+      </dl>
+      ${request.note ? `<p class="crew-overtime-note">${e(request.note)}</p>` : ""}
+      ${request.status !== "pending" ? "" : signup?.user_id === state.user.id
+        ? `<p>Een andere manager beoordeelt je aanvraag.</p>`
+        : `<div class="crew-overtime-actions">${button("Goedkeuren", "approve-overtime", request.id)}${button("Afwijzen", "reject-overtime", request.id, "secondary")}</div>`}
+    </article>`;
+  }
+  return shell(`<a class="crew-back" href="#manager">${icon("back", 16)} Terug naar dashboard</a>
+    ${heading("MANAGER · UREN", "Overuren", "Beoordeel de gewerkte tijden die medewerkers hebben doorgegeven.")}
+    <div class="crew-section-head"><h2>Te beoordelen (${pending.length})</h2>${refreshButton()}</div>
+    ${!state.data.overtime_requests ? `<p class="crew-alert">Overuren zijn nog niet beschikbaar.</p>` : pending.length
+      ? `<div class="crew-overtime-grid">${pending.map(requestCard).join("")}</div>`
+      : `<p class="crew-compact-empty">Geen aanvragen om te beoordelen.</p>`}
+    ${reviewed.length ? `<section class="crew-completed-section"><h2>Beoordeeld</h2><div class="crew-overtime-grid">${reviewed.map(requestCard).join("")}</div></section>` : ""}`, "manager");
 }
 function managerPage() {
   const upcoming = state.data.events.filter(event => event.end_date >= todayIso()).sort((a, b) => a.start_date.localeCompare(b.start_date));
@@ -705,7 +880,7 @@ function completedShiftsPage() {
 function completedShiftDetailPage(shift) {
   const members = workedSignups(shift);
   const total = members.reduce((sum, signup) => sum + workedMinutes(signup, shift), 0);
-  return shell(`<a class="crew-back" href="#completed-shifts">${icon("back", 16)} Terug naar afgeronde shifts</a>${heading("MANAGER · AFGERONDE SHIFT", eventOf(shift)?.title || shift.title, `${shift.title} · ${dateText(shift.date)} · ${shiftTime(shift)}`)}<div class="crew-section-head"><h2>Medewerkers</h2>${badge(`${members.length} gekoppeld`, "soft")}</div>${members.length ? `<div class="crew-data-table crew-finished-members-table"><div class="crew-data-head"><span>Naam</span><span>Rol</span><span>Start</span><span>Eind</span><span>Gewerkte uren</span></div>${members.map(signup => `<div class="crew-data-row"><strong data-label="Naam">${e(nameOf(signup.user_id))}</strong><span data-label="Rol">${e(signup.assigned_role || "Niet ingedeeld")}</span><span data-label="Start">${e(timeText(shift.start_time))}</span><span data-label="Eind">${e(timeText(shift.end_time))}</span><strong data-label="Gewerkte uren">${hoursText(workedMinutes(signup, shift))}</strong></div>`).join("")}</div>` : `<p class="crew-compact-empty">Geen aangemelde medewerkers voor deze shift.</p>`}<div class="crew-hours-total crew-hours-footer"><span>Totaal gewerkte uren</span><strong>${hoursText(total)}</strong></div>`, "manager");
+  return shell(`<a class="crew-back" href="#completed-shifts">${icon("back", 16)} Terug naar afgeronde shifts</a>${heading("MANAGER · AFGERONDE SHIFT", eventOf(shift)?.title || shift.title, `${shift.title} · ${dateText(shift.date)} · ${shiftTime(shift)}`)}<div class="crew-section-head"><h2>Medewerkers</h2>${badge(`${members.length} gekoppeld`, "soft")}</div>${members.length ? `<div class="crew-data-table crew-finished-members-table"><div class="crew-data-head"><span>Naam</span><span>Rol</span><span>Werktijd</span><span>Gewerkte uren</span></div>${members.map(signup => `<div class="crew-data-row"><strong data-label="Naam">${e(nameOf(signup.user_id))}</strong><span data-label="Rol">${e(signup.assigned_role || "Niet ingedeeld")}</span><span data-label="Werktijd">${e(datedHoursRange(workedTimes(signup, shift)))}</span><strong data-label="Gewerkte uren">${hoursText(workedMinutes(signup, shift))}</strong></div>`).join("")}</div>` : `<p class="crew-compact-empty">Geen aangemelde medewerkers voor deze shift.</p>`}<div class="crew-hours-total crew-hours-footer"><span>Totaal gewerkte uren</span><strong>${hoursText(total)}</strong></div>`, "manager");
 }
 function completedPage() {
   const shifts = completedShifts();
@@ -716,7 +891,7 @@ function completedDetailPage(shift) {
   const feedback = (state.data.shift_feedback || []).filter(item => item.shift_id === shift.id).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
   const total = members.reduce((sum, signup) => sum + workedMinutes(signup, shift), 0);
   const eventTotal = completedShifts().filter(item => item.event_id === shift.event_id).reduce((sum, item) => sum + workedSignups(item).reduce((subtotal, signup) => subtotal + workedMinutes(signup, item), 0), 0);
-  return shell(`<a class="crew-back" href="#completed">${icon("back", 16)} Terug naar afgeronde events</a>${heading("AFGERONDE SHIFT", eventOf(shift)?.title || shift.title, `${shift.title} · ${dateText(shift.date)} · ${shiftTime(shift)}`)}<div class="crew-hours-total"><span>Totaal uren shift</span><strong>${hoursText(total)}</strong><small>${members.length} gewerkte medewerkers · Totaal uren event: ${hoursText(eventTotal)}</small></div><section class="crew-completed-section"><h2>Medewerkers</h2>${members.length ? `<div class="crew-data-table crew-member-hours-table"><div class="crew-data-head"><span>Naam</span><span>Rol</span><span>Start</span><span>Eind</span><span>Gewerkte uren</span><span>Beoordeling</span></div>${members.map(signup => `<div class="crew-data-row"><strong data-label="Naam">${e(nameOf(signup.user_id))}</strong><span data-label="Rol">${e(signup.assigned_role || "Niet ingedeeld")}</span><span data-label="Start">${e(timeText(shift.start_time))}</span><span data-label="Eind">${e(timeText(shift.end_time))}</span><strong data-label="Gewerkte uren">${hoursText(workedMinutes(signup, shift))}</strong><span data-label="Beoordeling">${hearts(ratingOf(feedbackOf(shift.id, signup.user_id)))}</span></div>`).join("")}</div>` : `<p class="crew-compact-empty">Geen aangemelde medewerkers voor deze shift.</p>`}</section><section class="crew-completed-section"><h2>Feedback</h2>${feedback.length ? `<div class="crew-feedback-list">${feedback.map(item => `<div class="crew-feedback-row"><strong>${e(nameOf(item.user_id))}</strong><span>${hearts(ratingOf(item))}</span><p>${e(item.feedback_text ?? item.text ?? "") || "Geen geschreven feedback"}</p><time>${e(dateTimeText(item.created_at))}</time></div>`).join("")}</div>` : `<p class="crew-compact-empty">Nog geen feedback ontvangen.</p>`}</section>`, "manager");
+  return shell(`<a class="crew-back" href="#completed">${icon("back", 16)} Terug naar afgeronde events</a>${heading("AFGERONDE SHIFT", eventOf(shift)?.title || shift.title, `${shift.title} · ${dateText(shift.date)} · ${shiftTime(shift)}`)}<div class="crew-hours-total"><span>Totaal uren shift</span><strong>${hoursText(total)}</strong><small>${members.length} gewerkte medewerkers · Totaal uren event: ${hoursText(eventTotal)}</small></div><section class="crew-completed-section"><h2>Medewerkers</h2>${members.length ? `<div class="crew-data-table crew-member-hours-table"><div class="crew-data-head"><span>Naam</span><span>Rol</span><span>Werktijd</span><span>Gewerkte uren</span><span>Beoordeling</span></div>${members.map(signup => `<div class="crew-data-row"><strong data-label="Naam">${e(nameOf(signup.user_id))}</strong><span data-label="Rol">${e(signup.assigned_role || "Niet ingedeeld")}</span><span data-label="Werktijd">${e(datedHoursRange(workedTimes(signup, shift)))}</span><strong data-label="Gewerkte uren">${hoursText(workedMinutes(signup, shift))}</strong><span data-label="Beoordeling">${hearts(ratingOf(feedbackOf(shift.id, signup.user_id)))}</span></div>`).join("")}</div>` : `<p class="crew-compact-empty">Geen aangemelde medewerkers voor deze shift.</p>`}</section><section class="crew-completed-section"><h2>Feedback</h2>${feedback.length ? `<div class="crew-feedback-list">${feedback.map(item => `<div class="crew-feedback-row"><strong>${e(nameOf(item.user_id))}</strong><span>${hearts(ratingOf(item))}</span><p>${e(item.feedback_text ?? item.text ?? "") || "Geen geschreven feedback"}</p><time>${e(dateTimeText(item.created_at))}</time></div>`).join("")}</div>` : `<p class="crew-compact-empty">Nog geen feedback ontvangen.</p>`}</section>`, "manager");
 }
 function shiftManagePanel(shift) {
   const members = signupsOf(shift.id);
@@ -745,18 +920,19 @@ function render() {
   else if (page === "room") root.innerHTML = roomPage(shift, tab);
   else if (page === "signup" && shift) root.innerHTML = signupPage(shift);
   else if (page === "shifts") root.innerHTML = myShiftsPage();
-  else if (page === "hours") root.innerHTML = myHoursPage();
+  else if (page === "hours") root.innerHTML = id ? myOvertimePage(shift) : myHoursPage();
   else if (page === "rooms") root.innerHTML = roomsPage();
   else if (page === "planning") root.innerHTML = planningPage();
   else if (page === "marketplace") root.innerHTML = marketplacePage();
   else if (page === "notifications") root.innerHTML = notificationsPage();
   else if (page === "profile") root.innerHTML = profilePage();
   else if (page === "manager" && isManager()) root.innerHTML = managerPage();
+  else if (page === "overtime") root.innerHTML = isManager() ? managerOvertimePage() : shell(empty("Geen toegang", "Dit overzicht is alleen voor managers."), "home");
   else if (page === "completed-shifts") root.innerHTML = isManager() ? shift && isCompleted(shift) ? completedShiftDetailPage(shift) : completedShiftsPage() : shell(empty("Geen toegang", "Dit overzicht is alleen voor managers."), "home");
   else if (page === "completed" && isManager()) root.innerHTML = shift && isCompleted(shift) ? completedDetailPage(shift) : completedPage();
   else if (page === "manage" && event && isManager()) root.innerHTML = manageEventPage(event);
   else root.innerHTML = homePage();
-  document.title = `${page === "room" ? "Eventruimte" : page === "manager" ? "Manager" : page === "completed-shifts" ? "Afgeronde shifts" : page === "notifications" ? "Meldingen" : "Crew"} · LIEF Amsterdam`;
+  document.title = `${page === "room" ? "Eventruimte" : page === "manager" ? "Manager" : page === "completed-shifts" ? "Afgeronde shifts" : page === "notifications" ? "Meldingen" : page === "hours" ? "Mijn uren" : page === "overtime" ? "Overuren" : "Crew"} · LIEF Amsterdam`;
   if (allowed && tab === "taken" && itemId) requestAnimationFrame(() => document.getElementById(`task-${itemId}`)?.scrollIntoView({ block: "center" }));
   state.toast = "";
   const roomId = allowed ? id : null;
@@ -793,6 +969,57 @@ async function markNotificationRead(id) {
   notice.read_at = readAt;
 }
 
+function overtimeInput(value, preferLate) {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)) throw new Error("Vul beide datums en tijden in.");
+  const [date, time] = value.split("T");
+  const instant = amsterdamTime(date, time, preferLate);
+  if (amsterdamIsoMinute(instant) !== value) throw new Error("Kies een geldige Nederlandse datum en tijd.");
+  return instant;
+}
+async function overtimeRpc(name, params) {
+  const { error } = await supa.rpc(name, params);
+  if (error?.code === "P0001") throw new Error(error.message);
+  if (error) throw error;
+}
+async function submitOvertime(shiftId, values) {
+  const shift = shiftOf(shiftId), signup = mySignup(shiftId);
+  if (!shift || !signup?.available || shift.published === false || !isCompleted(shift) || !state.data.overtime_requests) {
+    throw new Error("Je kunt alleen overuren doorgeven voor je eigen afgeronde shift.");
+  }
+  const existing = overtimeOf(signup);
+  if (existing && existing.status !== "rejected") throw new Error("Er is al een openstaande of goedgekeurde aanvraag voor deze shift.");
+  const planned = plannedTimes(shift);
+  const start = overtimeInput(values.actual_start, false), end = overtimeInput(values.actual_end, true);
+  const extra = minutesBetween(start, end) - plannedMinutes(shift);
+  if (end <= start) throw new Error("Het einde moet na de start vallen.");
+  if (end > Date.now()) throw new Error("Het einde mag niet in de toekomst liggen.");
+  if (start >= planned.end || end <= planned.start) throw new Error("De ingevulde tijden moeten overlappen met je geplande shift.");
+  if (extra <= 0) throw new Error("Vul tijden in waarmee je langer hebt gewerkt dan gepland.");
+  const note = String(values.note || "").trim();
+  if (note.length > 300) throw new Error("Gebruik maximaal 300 tekens voor je toelichting.");
+  const actualStart = new Date(start).toISOString(), actualEnd = new Date(end).toISOString();
+  if (supa) {
+    await overtimeRpc("submit_overtime_request", { p_signup: signup.id, p_actual_start: actualStart, p_actual_end: actualEnd, p_note: note });
+  } else {
+    demoOvertimeRequests.push({
+      id: crypto.randomUUID(), signup_id: signup.id, status: "pending",
+      planned_start_at: new Date(planned.start).toISOString(), planned_end_at: new Date(planned.end).toISOString(),
+      actual_start_at: actualStart, actual_end_at: actualEnd, extra_minutes: extra, note, created_at: new Date().toISOString(),
+    });
+  }
+}
+async function reviewOvertime(id, approved) {
+  const request = state.data.overtime_requests?.find(item => item.id === id);
+  if (!request || request.status !== "pending") throw new Error("Deze aanvraag is al beoordeeld.");
+  const signup = state.data.shift_signups.find(item => item.id === request.signup_id);
+  if (signup?.user_id === state.user.id) throw new Error("Een andere manager moet je aanvraag beoordelen.");
+  if (supa) await overtimeRpc("review_overtime_request", { p_request: id, p_approve: approved });
+  else {
+    if (approved && !signup?.available) throw new Error("De medewerker staat niet meer op deze shift.");
+    request.status = approved ? "approved" : "rejected";
+  }
+}
+
 root.addEventListener("click", event => {
   const target = event.target.closest("[data-action]");
   if (!target) return;
@@ -810,6 +1037,12 @@ root.addEventListener("click", event => {
     else { state.authMode = id; state.toast = ""; render(); }
   }
   if (action === "refresh-tasks") refreshTasks(id);
+  if ((action === "approve-overtime" || action === "reject-overtime") && isManager()) run(async () => {
+    const approved = action === "approve-overtime";
+    await reviewOvertime(id, approved);
+    await refresh();
+    toast(approved ? "Overuren goedgekeurd en verwerkt." : "Aanvraag voor overuren afgewezen.");
+  });
   if (action === "refresh-page") refreshCurrent();
   if (action === "pick-file") target.closest("form")?.querySelector('input[type="file"]')?.click();
   if (action === "manager-action" && isManager()) { state.managerAction = id; state.managerEvent = ""; state.managerShift = ""; render(); document.querySelector(id === "staff" ? "#manager-events" : ".crew-create-form")?.scrollIntoView({ block: "start" }); }
@@ -1028,6 +1261,12 @@ root.addEventListener("click", event => {
 
 root.addEventListener("change", event => {
   const target = event.target, action = target.dataset.action;
+  if (action === "hours-year" || action === "hours-month") {
+    if (action === "hours-year") { hoursYear = target.value; hoursMonth = ""; }
+    else hoursMonth = target.value;
+    render();
+    root.querySelector(`[data-action="${action}"]`)?.focus();
+  }
   if (action === "notification-preference" && supa) run(async () => {
     const key = target.dataset.id;
     if (!notificationChoices.some(([name]) => name === key)) return;
@@ -1099,6 +1338,21 @@ root.addEventListener("submit", event => {
   if (!form) return;
   event.preventDefault();
   const values = Object.fromEntries(new FormData(form).entries());
+  if (form.dataset.form === "overtime") run(async () => {
+    const button = form.querySelector('button[type="submit"]');
+    const notice = form.querySelector("[data-overtime-error]");
+    button.disabled = true;
+    notice.hidden = true;
+    try { await submitOvertime(form.dataset.id, values); }
+    catch (error) {
+      notice.textContent = getError(error);
+      notice.hidden = false;
+      button.disabled = false;
+      return;
+    }
+    await refresh();
+    toast("Overuren ingediend. Je manager beoordeelt je aanvraag.");
+  });
   if (form.dataset.form === "login") run(async () => {
     const { error } = await supa.auth.signInWithPassword({ email: String(values.email).trim(), password: String(values.password) });
     if (error) throw error;
@@ -1336,7 +1590,7 @@ navigator.serviceWorker?.addEventListener("message", event => {
 });
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible" || !state.user) return;
-  refreshCurrent().catch(console.error);
+  if (!root.querySelector('[data-form="overtime"]')) refreshCurrent().catch(console.error);
   loadNotificationSettings().catch(console.error);
   const route = currentRoute();
   if (route.page === "room" && route.id) refreshTasks(route.id).catch(console.error);
